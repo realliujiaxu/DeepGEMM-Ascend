@@ -6,7 +6,7 @@ namespace deep_gemm::experimental {
 
 // Pack all AIV fields and AIC Wv startup inputs into Line 0 (0..63B), late AIC fields (o_sf, y) into Line 1.
 struct WvOProjArgs {
-    DG_GM_PTR(float8_e4m3_t) x; DG_GM_PTR(int16_t) x_sf; DG_GM_PTR(float8_e4m3_t) wv; DG_GM_PTR(int16_t) wv_sf;
+    DG_GM_PTR(void) x; DG_GM_PTR(int16_t) x_sf; DG_GM_PTR(void) wv; DG_GM_PTR(int16_t) wv_sf;
     DG_GM_PTR(float8_e4m3_t) o; DG_GM_PTR(float8_e4m3_t) mid; DG_GM_PTR(int16_t) mid_sf;
     uint32_t shape_m, x_sf_stride;
     DG_GM_PTR(int16_t) o_sf; DG_GM_PTR(bfloat16_t) y;
@@ -20,8 +20,7 @@ struct WvOProjArgs {
 
 namespace deep_gemm::experimental {
 
-inline constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
-inline constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
+inline constexpr uint32_t kWvInputDim = 4096, kWvOutputDim = 1024;
 
 inline constexpr uint32_t kWvL1BSlotBase = 0, kOL1BSlotBase = 4, kOPrefetchStartSlot = 8;
 inline constexpr uint32_t kWvEpilogueSlot = 9, kSelfMidReadySlot = 11, kMidStoredSlot = 13, kODrainSlot = 15;
@@ -119,35 +118,50 @@ __simd_vf__ inline void vf_nd_to_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst
     }
 }
 
-template <uint32_t BLOCK_M, bool kSingleMBlock>
+template <uint32_t BLOCK_M, bool kSingleMBlock, typename WvType = float8_e4m3_t, uint32_t kNumGroups = 8>
 __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
     asc_init();
     const auto& [x, x_sf, wv, wv_sf, o, mid, mid_sf, shape_m, x_sf_stride, o_sf, y] = get_replicated_args<WvOProjArgs>();
 
-    constexpr uint32_t BLOCK_N_WV = 256, MAD_N_WV = 128, BLOCK_N_O = 160;
+    static_assert(kNumGroups == 8 or kNumGroups == 16);
+    constexpr uint32_t kHidden = kNumGroups == 16 ? 7168 : 5120, kMidDim = kNumGroups * kWvOutputDim;
+    constexpr uint32_t BLOCK_N_WV = 256, MAD_N_WV = 128, BLOCK_N_O = kHidden / kNumAICores;
+    constexpr uint32_t kWvWaves = kMidDim / (BLOCK_N_WV * kNumAICores);
+    // Forward a core's intermediate tile directly to L1 only when it produces one Wv tile.
+    constexpr bool kForwardMid = kSingleMBlock and kWvWaves == 1;
     constexpr uint32_t BLOCK_K = 256, MAD_K = 128, FRAC_K = get_frac_k<uint8_t>();
-    constexpr uint32_t kNumWvKBlocks = kWvInputDim / BLOCK_K, kNumOKBlocks = kMidDim / BLOCK_K;
-    constexpr bool kAIVStreamsWv = BLOCK_M <= 128;
+    // Keep Wv transfer sizes in bytes constant across FP8 and BF16 so both use the same pipeline.
+    constexpr bool kWvMX = std::is_same_v<WvType, float8_e4m3_t>;
+    constexpr uint32_t BLOCK_K_WV = BLOCK_K / sizeof(WvType), MAD_K_WV = MAD_K / sizeof(WvType);
+    constexpr uint32_t kNumWvKBlocks = kWvInputDim / BLOCK_K_WV, kNumOKBlocks = kMidDim / BLOCK_K;
+#ifdef DG_ABLATE_AIV_WV
+    // Ablation: Wv weights always stream through the AIC MTE2 direct path, AIVs idle during Wv
+    constexpr bool kAIVStreamsWv = false;
+#else
+    constexpr bool kAIVStreamsWv = kWvWaves == 1 and BLOCK_M <= 128;
+#endif
     constexpr uint32_t kNumL0Stages = 2, kNumWvSFStages = 2, kNumWvSFKBlocks = 4;
     constexpr uint32_t kNumWvNBlocks = kWvOutputDim / BLOCK_N_WV;
     constexpr uint32_t kBlockSFK = BLOCK_K / MX_SF_DIVISOR, kMadSFK = MAD_K / MX_SF_DIVISOR;
     constexpr uint32_t kChunkWvSFK = kNumWvSFKBlocks * kBlockSFK;
     constexpr uint32_t kWvShapeSFK = kWvInputDim / MX_SF_DIVISOR, kOShapeSFK = kMidDim / MX_SF_DIVISOR;
-    constexpr uint32_t kNumL1StagesWv = kAIVStreamsWv ? 4 : 3, kNumL1StagesO = 4;
+    constexpr uint32_t kNumL1StagesWv = kWvWaves == 2 ? 2 : (kAIVStreamsWv ? 4 : 3);
+    constexpr uint32_t kNumL1StagesO = kWvWaves == 2 ? 2 : 4;
     constexpr uint32_t kNumAIVWvL1Slots = kAIVStreamsWv ? kNumL1StagesWv : 1;
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStore = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    static_assert(kSingleMBlock or not kAIVStreamsWv);
-    static_assert(kSingleMBlock or kNumOKBlocks % kNumL1StagesO == 0);
+    static_assert(kForwardMid or not kAIVStreamsWv);
+    static_assert(kForwardMid or kNumOKBlocks % kNumL1StagesO == 0);
     static_assert(kNumWvKBlocks % (kNumWvSFKBlocks * kNumWvSFStages) == 0);
 
     const uint32_t core_idx = block_idx, num_m_tiles = kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M);
     const uint32_t group_idx = core_idx / kNumWvNBlocks, wv_n_idx = core_idx % kNumWvNBlocks * BLOCK_N_WV;
+    const uint32_t num_wv_tiles = num_m_tiles * kWvWaves;
     const uint32_t o_n_idx = core_idx * BLOCK_N_O;
 
-    const gm_ptr<float8_e4m3_t, Major::K> gm_a_wv(uint64_t(kNumGroups) * kWvInputDim, reinterpret_cast<uintptr_t>(x), kWvInputDim);
-    const gm_ptr<float8_e4m3_t, Major::K> gm_b_wv(kWvInputDim, reinterpret_cast<uintptr_t>(wv), uint64_t(kWvOutputDim) * kWvInputDim);
+    const gm_ptr<WvType, Major::K> gm_a_wv(uint64_t(kNumGroups) * kWvInputDim, reinterpret_cast<uintptr_t>(x), kWvInputDim);
+    const gm_ptr<WvType, Major::K> gm_b_wv(kWvInputDim, reinterpret_cast<uintptr_t>(wv), uint64_t(kWvOutputDim) * kWvInputDim);
     const gm_ptr<int16_t, Major::MN> gm_sfa_wv(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kWvShapeSFK);
     const gm_ptr<int16_t, Major::MN> gm_sfb_wv(kWvOutputDim, reinterpret_cast<uintptr_t>(wv_sf), uint64_t(kWvOutputDim) * kWvShapeSFK);
     const gm_ptr<float8_e4m3_t, Major::K> gm_b_o(kMidDim, reinterpret_cast<uintptr_t>(o));
@@ -156,8 +170,8 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
 
     // Pin O-proj B scales at the base of L1 across Wv and all O-proj M-tiles
     constexpr l1_ptr<int16_t> l1_sfb_o(BLOCK_N_O, kOShapeSFK, 0);
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a_wv(BLOCK_M, BLOCK_K, l1_sfb_o.offset(1));
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b_wv(BLOCK_N_WV, BLOCK_K, l1a_wv.offset(kNumL1StagesWv));
+    constexpr l1_ptr<WvType, Major::K> l1a_wv(BLOCK_M, BLOCK_K_WV, l1_sfb_o.offset(1));
+    constexpr l1_ptr<WvType, Major::K> l1b_wv(BLOCK_N_WV, BLOCK_K_WV, l1a_wv.offset(kNumL1StagesWv));
     constexpr l1_ptr<int16_t> l1_sfa_wv(BLOCK_M, kChunkWvSFK, l1b_wv.offset(kNumL1StagesWv));
     constexpr l1_ptr<int16_t> l1_sfb_wv(BLOCK_N_WV, kChunkWvSFK, l1_sfa_wv.offset(kNumWvSFStages));
 
@@ -167,16 +181,18 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
     static_assert(l1_sfb_wv.offset(kNumWvSFStages) <= L1SizeBytes and l1b_o.offset(kNumL1StagesO) <= L1SizeBytes, "L1 overflow");
 
     constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, MAD_K);
-    constexpr l0b_ptr<float8_e4m3_t> l0b_wv(MAD_N_WV, MAD_K);
+    constexpr l0a_ptr<WvType> l0a_wv(BLOCK_M, MAD_K_WV);
+    constexpr l0b_ptr<WvType> l0b_wv(MAD_N_WV, MAD_K_WV);
     constexpr l0b_ptr<float8_e4m3_t> l0b_o(BLOCK_N_O, MAD_K);
     constexpr l0c_ptr<float> l0c_wv(BLOCK_M, MAD_N_WV);
     constexpr l0c_ptr<float> l0c_o(BLOCK_M, BLOCK_N_O);
+    static_assert(l0a_wv.offset(kNumL0Stages) <= L0ASizeBytes);
     static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b_wv.offset(kNumL0Stages) <= L0BSizeBytes and l0b_o.offset(kNumL0Stages) <= L0BSizeBytes);
     static_assert(l0c_wv.offset(BLOCK_N_WV / MAD_N_WV) <= L0CSizeBytes and l0c_o.offset(1) <= L0CSizeBytes);
 
     // Partition UB into Wv/epilogue [0, kORegionBase) and disjoint O-weight buffers above kORegionBase
     // Host selects BLOCK_M = aligned(M, FRAC_MN) for single-tile M, guaranteeing actual_m > kEpiM under kSplitMidM
-    constexpr bool kSplitMidM = kSingleMBlock and not kAIVStreamsWv;
+    constexpr bool kSplitMidM = kForwardMid and not kAIVStreamsWv;
     constexpr uint32_t kHalfNWv = BLOCK_N_WV / 2, kHalfNO = BLOCK_N_O / 2;
     constexpr uint32_t kEpiM = kSplitMidM ? aligned(BLOCK_M / 2, FRAC_MN) : BLOCK_M;
     constexpr uint32_t kNumEpiStages = kSplitMidM ? 2 : 1, kNumWvStagesUB = kAIVStreamsWv ? 2 : 1;
@@ -222,39 +238,41 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
 
         notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1StagesWv>(kWvL1Empty);
-        notify<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
+        if constexpr (kWvMX)
+            notify<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
         set_intra_blocks<PIPE_MTE1, kNumAIVWvL1Slots, kWvL1BSlotBase>(0);
         set_intra_blocks<PIPE_MTE1, kNumAIVWvL1Slots, kWvL1BSlotBase>(1);
 
-        const auto b_wv = gm_b_wv.batch(group_idx).index(wv_n_idx, 0);
-        const auto sfb_wv = gm_sfb_wv.batch(group_idx).index(wv_n_idx, 0);
-
-        // Offload Wv weights to AIVs for MTE2-bound M <= 128; stream uncontended on AIC for Cube-bound M > 128
-        for (uint32_t m_tile_idx = 0, m_idx = 0; m_tile_idx < num_m_tiles; ++ m_tile_idx, m_idx += BLOCK_M) {
+        // Each wave produces 256 columns per core. Store all waves before consuming the wider O input.
+        for (uint32_t wv_tile = 0; wv_tile < num_wv_tiles; ++ wv_tile) {
+            const uint32_t m_idx = (wv_tile / kWvWaves) * BLOCK_M;
+            const uint32_t wv_group = group_idx + (wv_tile % kWvWaves) * (kNumAICores / kNumWvNBlocks);
+            const auto b_wv = gm_b_wv.batch(wv_group).index(wv_n_idx, 0);
+            const auto sfb_wv = gm_sfb_wv.batch(wv_group).index(wv_n_idx, 0);
             const uint32_t actual_m = kSingleMBlock ? shape_m : min(shape_m - m_idx, BLOCK_M);
-            const auto a_wv = gm_a_wv.batch(group_idx).index(m_idx, 0);
-            const auto sfa_wv = gm_sfa_wv.batch(group_idx).index(m_idx, 0);
+            const auto a_wv = gm_a_wv.batch(wv_group).index(m_idx, 0);
+            const auto sfa_wv = gm_sfa_wv.batch(wv_group).index(m_idx, 0);
 
             for (uint32_t k_block_idx = 0; k_block_idx < kNumWvKBlocks; ++ k_block_idx) {
-                const uint32_t k_idx = k_block_idx * BLOCK_K;
-                const uint32_t l1_stage_idx = (m_tile_idx * kNumWvKBlocks + k_block_idx) % kNumL1StagesWv;
+                const uint32_t k_idx = k_block_idx * BLOCK_K_WV;
+                const uint32_t l1_stage_idx = (wv_tile * kNumWvKBlocks + k_block_idx) % kNumL1StagesWv;
                 const uint32_t k_within_chunk = k_block_idx % kNumWvSFKBlocks;
                 const uint32_t wv_sf_stage_idx = (k_block_idx / kNumWvSFKBlocks) % kNumWvSFStages;
-                const bool aiv_b = kAIVStreamsWv or (m_tile_idx == 0 and k_block_idx == 0);
+                const bool aiv_b = kAIVStreamsWv or (wv_tile == 0 and k_block_idx == 0);
 
                 wait<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
-                copy_gm_to_l1(l1a_wv[l1_stage_idx], a_wv.index(0, k_idx), actual_m, BLOCK_K, kL2CtrlA);
+                copy_gm_to_l1(l1a_wv[l1_stage_idx], a_wv.index(0, k_idx), actual_m, BLOCK_K_WV, kL2CtrlA);
                 if (not aiv_b)
-                    copy_gm_to_l1(l1b_wv[l1_stage_idx], b_wv.index(0, k_idx), BLOCK_N_WV, BLOCK_K, kL2CtrlB);
+                    copy_gm_to_l1(l1b_wv[l1_stage_idx], b_wv.index(0, k_idx), BLOCK_N_WV, BLOCK_K_WV, kL2CtrlB);
                 notify<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
 
-                if (k_within_chunk == 0) {
+                if (kWvMX and k_within_chunk == 0) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty, wv_sf_stage_idx);
                     copy_gm_to_l1_mx(l1_sfa_wv[wv_sf_stage_idx], sfa_wv.index(0, k_block_idx * kBlockSFK), actual_m, kChunkWvSFK, kL2CtrlA);
                     copy_gm_to_l1_mx(l1_sfb_wv[wv_sf_stage_idx], sfb_wv.index(0, k_block_idx * kBlockSFK), BLOCK_N_WV, kChunkWvSFK, kL2CtrlB);
                     notify<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
                 }
-                if (m_tile_idx + 1 == num_m_tiles and k_block_idx == kNumWvKBlocks - 1) {
+                if (wv_tile + 1 == num_wv_tiles and k_block_idx == kNumWvKBlocks - 1) {
                     if constexpr (not kAIVStreamsWv) {
                         set_intra_block(PIPE_MTE2, 0, kOPrefetchStartSlot);
                         set_intra_block(PIPE_MTE2, 1, kOPrefetchStartSlot);
@@ -272,25 +290,27 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                     if (k_block_idx == kNumWvKBlocks - 1)
                         wait_mid_stage.template operator()<PIPE_FIX>(kWvEpilogueSlot, cd_stage_idx);
 
-                    for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
-                        const auto sf_pair_idx = uint16_t(k_within_chunk * kBlockSFK + k_mad_idx / MX_SF_DIVISOR);
-                        auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, MAD_K);
-                        auto l0b_tile = l0b_wv[l0_stage_idx].as_mad_aligned(MAD_N_WV, MAD_K);
+                    for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K_WV; k_mad_idx += MAD_K_WV, ++ l0_stage_idx) {
+                        auto l0a_tile = l0a_wv[l0_stage_idx].as_mad_aligned(actual_m, MAD_K_WV);
+                        auto l0b_tile = l0b_wv[l0_stage_idx].as_mad_aligned(MAD_N_WV, MAD_K_WV);
 
                         wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
                         if (cd_stage_idx == 0)
                             copy_l1_to_l0a(l0a_tile, l1a_wv[l1_stage_idx], 0, k_mad_idx);
                         copy_l1_to_l0b(l0b_tile, l1b_wv[l1_stage_idx], n_mad_idx, k_mad_idx);
-                        if (k_within_chunk == 0 and cd_stage_idx == 0 and k_mad_idx == 0)
-                            wait<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
-                        if (cd_stage_idx == 0)
-                            copy_l1_to_l0a_mx(l0a_tile, l1_sfa_wv[wv_sf_stage_idx], 0, sf_pair_idx, MAD_K);
-                        copy_l1_to_l0b_mx(l0b_tile, l1_sfb_wv[wv_sf_stage_idx], n_mad_idx, sf_pair_idx, MAD_K);
+                        if constexpr (kWvMX) {
+                            const auto sf_pair_idx = uint16_t(k_within_chunk * kBlockSFK + k_mad_idx / MX_SF_DIVISOR);
+                            if (k_within_chunk == 0 and cd_stage_idx == 0 and k_mad_idx == 0)
+                                wait<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
+                            if (cd_stage_idx == 0)
+                                copy_l1_to_l0a_mx(l0a_tile, l1_sfa_wv[wv_sf_stage_idx], 0, sf_pair_idx, MAD_K_WV);
+                            copy_l1_to_l0b_mx(l0b_tile, l1_sfb_wv[wv_sf_stage_idx], n_mad_idx, sf_pair_idx, MAD_K_WV);
+                        }
                         notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
 
                         wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
-                        mad(l0c_tile, l0a_tile, l0b_tile, actual_m, MAD_N_WV, MAD_K,
-                            (k_block_idx == kNumWvKBlocks - 1 and k_mad_idx + MAD_K >= BLOCK_K) ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
+                        mad(l0c_tile, l0a_tile, l0b_tile, actual_m, MAD_N_WV, MAD_K_WV,
+                            (k_block_idx == kNumWvKBlocks - 1 and k_mad_idx + MAD_K_WV >= BLOCK_K_WV) ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
                             k_block_idx == 0 and k_mad_idx == 0);
                         notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
                     }
@@ -311,17 +331,18 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                 }
 
                 notify<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
-                if (k_within_chunk + 1 == kNumWvSFKBlocks)
+                if (kWvMX and k_within_chunk + 1 == kNumWvSFKBlocks)
                     notify<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty, wv_sf_stage_idx);
             }
         }
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1StagesWv>(kWvL1Empty);
-        wait<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
+        if constexpr (kWvMX)
+            wait<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
 
         // Hand L1 over to O-proj; single-tile M <= 256 forwards step 0 on-chip and splits step 1 inter-core sync
         set_intra_blocks<PIPE_MTE1, kNumL1StagesO, kOL1BSlotBase>(0);
         set_intra_blocks<PIPE_MTE1, kNumL1StagesO, kOL1BSlotBase>(1);
-        if constexpr (kSingleMBlock) {
+        if constexpr (kForwardMid) {
             notify<PIPE_MTE1, PIPE_MTE2, kNumL1StagesO - 1>(kOL1Empty, 1);
         } else {
             wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot, 1);
@@ -347,11 +368,11 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                 const uint32_t k_block_idx = (core_idx + step_idx) % kNumOKBlocks;
                 const uint32_t l1_stage_idx = step_idx % kNumL1StagesO;
 
-                if (kSingleMBlock and step_idx == 1) {
+                if (kForwardMid and step_idx == 1) {
                     sync_mid_stored(1);
                     load_o_a(1, k_block_idx, 1, MAD_K);
                     notify<PIPE_MTE2, PIPE_MTE1>(kOL1SecondHalfFull);
-                } else if (not kSingleMBlock or step_idx >= 2) {
+                } else if (not kForwardMid or step_idx >= 2) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kOL1Empty, l1_stage_idx);
                     load_o_a(l1_stage_idx, k_block_idx, 0, BLOCK_K);
                     notify<PIPE_MTE2, PIPE_MTE1>(kOL1Full, l1_stage_idx);
@@ -359,7 +380,7 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
 
                 wait_intra_block(PIPE_MTE1, 0, kOL1BSlotBase + l1_stage_idx);
                 wait_intra_block(PIPE_MTE1, 1, kOL1BSlotBase + l1_stage_idx);
-                if (not kSingleMBlock or step_idx >= 1)
+                if (not kForwardMid or step_idx >= 1)
                     wait<PIPE_MTE2, PIPE_MTE1>(kOL1Full, l1_stage_idx);
                 if (m_tile_idx == 0 and step_idx == 0)
                     wait<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
@@ -369,7 +390,7 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                     auto l0b_tile = l0b_o[l0_stage_idx].as_mad_aligned(BLOCK_N_O, MAD_K);
                     const l1_ptr<int16_t> sfa_l1_half(BLOCK_M, kMadSFK, l1_sfa_o[l1_stage_idx].addr + l0_stage_idx * sf_half_bytes);
 
-                    if constexpr (kSingleMBlock) {
+                    if constexpr (kForwardMid) {
                         if (step_idx == 0)
                             wait_mid_stage.template operator()<PIPE_MTE1>(kSelfMidReadySlot, l0_stage_idx);
                         if (step_idx == 1 and l0_stage_idx == 1)
@@ -390,7 +411,7 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                     notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
 
                     // Prefetch the first half of step 1 right after issuing step 0 half 0, overlapping second-half quantization
-                    if (kSingleMBlock and step_idx == 0 and l0_stage_idx == 0) {
+                    if (kForwardMid and step_idx == 0 and l0_stage_idx == 0) {
                         sync_mid_stored(0);
                         wait<PIPE_MTE1, PIPE_MTE2>(kOL1Empty, 1);
                         load_o_a(1, (core_idx + 1) % kNumOKBlocks, 0, MAD_K);
@@ -433,8 +454,8 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
 
         const auto load_wv_raw = [&](uint32_t k_block_idx) __aicore__ {
             const uint32_t stage_idx = k_block_idx % kNumWvStagesUB;
-            copy_gm_to_ub(ub_wv_raw[stage_idx].ptr(), b_wv.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
-                          kHalfNWv, BLOCK_K, b_wv.stride_outer, kL2CtrlB);
+            copy_gm_to_ub(ub_wv_raw[stage_idx].ptr(), b_wv.index(0, k_block_idx * BLOCK_K_WV).template ptr<uint8_t>(),
+                          kHalfNWv, BLOCK_K_WV * sizeof(WvType), b_wv.stride_outer * sizeof(WvType), kL2CtrlB);
             notify<PIPE_MTE2, PIPE_V>(kWvRawFull, stage_idx);
         };
         const auto load_o_raw = [&](uint32_t step_idx) __aicore__ {
@@ -500,14 +521,16 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
         set_intra_blocks<PIPE_V, kNumEpiStages, kWvEpilogueSlot>(subblock_idx);
 
         // Quantize Wv outputs into mid and prestage initial O weights on the last M-tile
-        for (uint32_t m_tile_idx = 0, m_idx = 0; m_tile_idx < num_m_tiles; ++ m_tile_idx, m_idx += BLOCK_M) {
+        for (uint32_t wv_tile = 0; wv_tile < num_wv_tiles; ++ wv_tile) {
+            const uint32_t m_idx = (wv_tile / kWvWaves) * BLOCK_M;
+            const uint32_t wv_block = core_idx + (wv_tile % kWvWaves) * kNumAICores;
             const uint32_t actual_m = kSingleMBlock ? shape_m : min(shape_m - m_idx, BLOCK_M);
             const uint32_t sf_half_bytes = ceil_div(actual_m, FRAC_MN) * kMadSFK * kDataBlockBytes;
             auto mid_tile = reinterpret_cast<__gm__ uint8_t*>(mid + uint64_t(m_idx) * kMidDim);
             auto sf_tile = reinterpret_cast<__gm__ uint8_t*>(mid_sf + uint64_t(m_idx) * kOShapeSFK);
-            const bool last_m_tile = m_tile_idx + 1 == num_m_tiles;
+            const bool last_wv_tile = wv_tile + 1 == num_wv_tiles;
 
-            if (last_m_tile) {
+            if (last_wv_tile) {
                 if constexpr (not kAIVStreamsWv) {
                     wait_intra_block(PIPE_MTE2, subblock_idx, kOPrefetchStartSlot);
                     for (uint32_t step_idx = 0; step_idx < kNumORawStages; ++ step_idx)
@@ -532,7 +555,7 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                     notify<PIPE_V, PIPE_MTE3>(kMidFull, pass_idx);
                     wait<PIPE_V, PIPE_MTE3>(kMidFull, pass_idx);
 
-                    if constexpr (kSingleMBlock) {
+                    if constexpr (kForwardMid) {
                         asc_copy_ub2l1(l1a_o[0].template ptr<uint8_t>() + col_half_idx * BLOCK_M * MAD_N_WV + row_offset * FRAC_K,
                                        ub_epi_nz[pass_idx].ptr(), MAD_N_WV / FRAC_K, num_rows, pitch_rows - num_rows, BLOCK_M - num_rows);
                         asc_copy_ub2l1(l1_sfa_o[0].template ptr<uint8_t>() + col_half_idx * sf_half_bytes + sf_row_offset_bytes,
@@ -540,17 +563,17 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                         set_intra_block(PIPE_MTE3, subblock_idx, kSelfMidReadySlot + pass_idx);
                     }
 
-                    const uint64_t mid_col_idx = core_idx * BLOCK_K + col_half_idx * MAD_N_WV;
+                    const uint64_t mid_col_idx = wv_block * BLOCK_K + col_half_idx * MAD_N_WV;
                     asc_copy_ub2gm_align(mid_tile + mid_col_idx * actual_m + row_offset * kDataBlockBytes,
                                          ub_epi_nz[pass_idx].ptr(), MAD_N_WV / FRAC_K, num_rows * kDataBlockBytes, kL2CtrlStore,
                                          uint64_t(actual_m) * kDataBlockBytes, pitch_rows * kDataBlockBytes);
-                    asc_copy_ub2gm_align(sf_tile + (core_idx * 2 + col_half_idx) * sf_half_bytes + sf_row_offset_bytes,
+                    asc_copy_ub2gm_align(sf_tile + (wv_block * 2 + col_half_idx) * sf_half_bytes + sf_row_offset_bytes,
                                          ub_epi_sf[pass_idx].template ptr<uint8_t>(), 1, sf_bytes, kL2CtrlStore, 0, 0);
-                } else if constexpr (kSingleMBlock) {
+                } else if constexpr (kForwardMid) {
                     set_intra_block(PIPE_MTE3, subblock_idx, kSelfMidReadySlot + pass_idx);
                 }
 
-                if (not last_m_tile) {
+                if (not last_wv_tile) {
                     notify<PIPE_MTE3, PIPE_V>(kMidEmpty, pass_idx);
                     wait<PIPE_MTE3, PIPE_V>(kMidEmpty, pass_idx);
                     set_intra_block(PIPE_V, subblock_idx, kWvEpilogueSlot + pass_idx);

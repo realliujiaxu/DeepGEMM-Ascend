@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <type_traits>
 
@@ -89,6 +90,15 @@ inline void init_jit(const std::string& version, const std::string& library_root
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
             "--cce-disable-vf-stack-reserved-ubuf");
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++20");
+        // Escape hatch for toolchain quirks, e.g. pinning bisheng's gcc include detection:
+        // DG_JIT_EXTRA_BISHENG_FLAGS="--gcc-toolchain=/opt/gcc11tc"
+        if (const auto extra_flags = deep_jit::get_env<std::string>("DG_JIT_EXTRA_BISHENG_FLAGS"); not extra_flags.empty())
+            for (std::istringstream flag_stream(extra_flags); flag_stream; ) {
+                std::string flag;
+                flag_stream >> flag;
+                if (not flag.empty())
+                    jit_runtime->default_compiler_options.extra_bisheng_flags.push_back(flag);
+            }
         if (deep_jit::get_env<bool>("DG_JIT_WITH_LINEINFO"))
             jit_runtime->default_compiler_options.debug_info = true;
         return jit_runtime;

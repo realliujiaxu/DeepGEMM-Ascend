@@ -22,7 +22,7 @@ QKV_SHAPES = (
     (513, 32768),
     (513, 36864),
 )
-O_PROJ_SHAPES = (1, 96, 128, 192, 224, 240, 256, 513)
+O_PROJ_SHAPES = (1, 96, 128, 129, 192, 224, 240, 256, 257, 513)
 
 
 def calc_diff(actual: torch.Tensor, expected: torch.Tensor) -> float:
@@ -126,22 +126,33 @@ def init_qkv_case(case: dict, seed: int = 2026, weight_cache: dict | None = None
     case['cache'].fill_(0x35)
 
 
-def make_o_proj_case(m: int, device: str = 'npu') -> dict:
-    x = (
-        torch.empty((m, 8, 4096), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty_strided((m, 8, 64), (1, 64 * m, m), dtype=torch.int16, device=device),
-    )
+def make_o_proj_case(m: int, device: str = 'npu', bf16_wv: bool = False, groups: int = 8) -> dict:
+    hidden = 7168 if groups == 16 else 5120
+    if bf16_wv:
+        x = torch.empty((m, groups, 4096), dtype=torch.bfloat16, device=device)
+        wv_weight = torch.empty((groups, 1024, 4096), dtype=torch.bfloat16, device=device)
+    else:
+        x = (
+            torch.empty((m, groups, 4096), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty_strided((m, groups, 64), (1, 64 * m, m), dtype=torch.int16, device=device),
+        )
+        wv_weight = make_fp8_pair((groups, 1024, 4096), device)
     return dict(
         x=x,
-        wv_weight=make_fp8_pair((8, 1024, 4096), device),
-        o_weight=make_fp8_pair((5120, 8192), device),
-        y=torch.empty((m, 5120), dtype=torch.bfloat16, device=device),
+        wv_weight=wv_weight,
+        o_weight=make_fp8_pair((hidden, groups * 1024), device),
+        y=torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
     )
 
 
 def init_o_proj_case(case: dict, seed: int = 2026, weight_cache: dict | None = None) -> None:
     for idx, key in enumerate(('x', 'wv_weight', 'o_weight')):
-        fill_fp8_pair(case[key], seed + idx, weight_cache if key != 'x' else None)
+        operand = case[key]
+        if isinstance(operand, torch.Tensor):
+            gen = torch.Generator().manual_seed(seed + idx)
+            operand.copy_(torch.randn(operand.shape, generator=gen, dtype=torch.bfloat16))
+        else:
+            fill_fp8_pair(operand, seed + idx, weight_cache if key != 'x' else None)
 
 
 def qkv_reference(case: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -203,10 +214,17 @@ def check_qkv_reference(case: dict) -> None:
 
 def check_o_proj_reference(case: dict) -> None:
     m, device = case['y'].size(0), case['y'].device
-    mid = torch.empty((m, 8, 1024), dtype=torch.float8_e4m3fn, device=device)
-    sf = torch.empty((128, m), dtype=torch.int16, device=device).mT
+    groups = case['o_weight'][0].size(1) // 1024
+    mid = torch.empty((m, groups, 1024), dtype=torch.float8_e4m3fn, device=device)
+    sf = torch.empty((groups * 1024 // 64, m), dtype=torch.int16, device=device).mT
     y_ref = torch.empty_like(case['y'])
-    deep_gemm.fp8_einsum('bhr,hdr->bhd', case['x'], case['wv_weight'], (mid, sf), recipe=(1, 1, 32))
+    if isinstance(case['wv_weight'], torch.Tensor):
+        grouped = torch.einsum('bhr,hdr->bhd', case['x'].cpu().float(), case['wv_weight'].cpu().float())
+        values, scales = quantize_mx_fp8(grouped.flatten(1))
+        mid.copy_(values.view_as(mid))
+        sf.copy_(scales)
+    else:
+        deep_gemm.fp8_einsum('bhr,hdr->bhd', case['x'], case['wv_weight'], (mid, sf), recipe=(1, 1, 32))
     deep_gemm.fp8_gemm_nt((mid.flatten(1), sf), case['o_weight'], y_ref, recipe=(1, 1, 32))
     assert_close(case['y'], y_ref)
 
@@ -226,13 +244,17 @@ def check_replay(
     with torch.npu.graph(graph):
         api(**case)
 
-    saved_x = case['x'][0].clone()
+    x = case['x'][0] if isinstance(case['x'], tuple) else case['x']
+    saved_x = x.clone()
     for idx in range(rounds):
-        case['x'][0].copy_(saved_x)
+        x.copy_(saved_x)
         if idx % 3 == 1:
-            case['x'][0].zero_()
+            x.zero_()
         elif idx % 3 == 2:
-            case['x'][0].view(torch.uint8).bitwise_xor_(128)
+            if x.dtype == torch.bfloat16:
+                x.neg_()
+            else:
+                x.view(torch.uint8).bitwise_xor_(128)
         if 'cache' in case:
             case['cache'].fill_(0x35)
 
@@ -246,6 +268,9 @@ def check_replay(
         for key in output_keys:
             assert_bitwise_equal(case[key], expected[key])
 
+    # Keep the reference and subsequent alignment checks on nonzero input for any round count.
+    x.copy_(saved_x)
+    api(**case)
     check_fn(case)
     m = case[output_keys[0]].size(0)
     print(f' > {label}: M={m} reference, positional/keyword API and {rounds} updated graph replays passed', flush=True)
@@ -289,18 +314,21 @@ def check_qkv_alignment(case: dict) -> None:
 
 def check_o_proj_alignment(case: dict) -> None:
     local = {
-        key: (offset_view(val[0]), offset_view(val[1])) if isinstance(val, tuple) else val
+        key: (offset_view(val[0]), offset_view(val[1])) if isinstance(val, tuple) else
+             (offset_view(val) if key != 'y' else val)
         for key, val in case.items()
     }
     m = case['y'].size(0)
-    padded_sf = torch.full((1 + 8 * 64 * (m + 15),), 0x7F7F, dtype=torch.int16, device=case['y'].device).as_strided(
-        (m, 8, 64), (1, 64 * (m + 15), m + 15), storage_offset=1)
-    padded_sf.copy_(case['x'][1])
-    local['x'] = (local['x'][0], padded_sf)
+    if isinstance(case['x'], tuple):
+        groups = case['x'][0].size(1)
+        padded_sf = torch.full((1 + groups * 64 * (m + 15),), 0x7F7F, dtype=torch.int16, device=case['y'].device).as_strided(
+            (m, groups, 64), (1, 64 * (m + 15), m + 15), storage_offset=1)
+        padded_sf.copy_(case['x'][1])
+        local['x'] = (local['x'][0], padded_sf)
     local['y'] = torch.empty_like(case['y'])
     deep_gemm.experimental.v41f_wv_o_proj(**local)
     assert_bitwise_equal(local['y'], case['y'])
-    print(' > o_proj: offset views, output alignment, and padded scale strides passed', flush=True)
+    print(' > o_proj: offset input views and output alignment passed', flush=True)
 
 
 def benchmark_qkv(case: dict) -> None:
@@ -319,7 +347,10 @@ def benchmark_qkv(case: dict) -> None:
 
 
 def benchmark_o_proj(case: dict) -> None:
-    fill_fp8_pair(case['x'], 2026)
+    if isinstance(case['x'], tuple):
+        fill_fp8_pair(case['x'], 2026)
+    else:
+        case['x'].normal_()
     prof = bench_msprof(
         partial(deep_gemm.experimental.v41f_wv_o_proj, **case),
         kernel_names='v41f_wv_o_proj_kernel',
@@ -327,9 +358,11 @@ def benchmark_o_proj(case: dict) -> None:
         backend='persistent',
     )
     m, n = case['y'].shape
-    flops = 2 * m * (8 * 4096 * 1024 + 8192 * 5120)
+    mid_dim = case['o_weight'][0].size(1)
+    flops = 2 * m * mid_dim * (4096 + n)
     check_o_proj_reference(case)
-    print(f' > v41f_wv_o_proj: M={m}, N={n}: {prof.dur_us:.3f} us, '
+    dtype = 'mxfp8' if isinstance(case['wv_weight'], tuple) else 'bf16'
+    print(f' > v41f_wv_o_proj/{dtype}: M={m}, N={n}: {prof.dur_us:.3f} us, '
           f'{prof.tflops(flops):.2f} TFLOPS (bench_msprof/persistent)', flush=True)
 
 
@@ -348,15 +381,16 @@ def compile_v41f_qkv_lora(shapes: tuple[tuple[int, int], ...]) -> None:
     par_compile(kernels)
 
 
-def compile_v41f_wv_o_proj(shapes: tuple[int, ...]) -> None:
+def compile_v41f_wv_o_proj(shapes: tuple[int, ...], groups: int = 8) -> None:
     torch.npu.current_stream()
     kernels = []
     for m in shapes:
-        case = make_o_proj_case(m, device='meta')
-        mid = torch.empty((m, 8, 1024), dtype=torch.float8_e4m3fn, device='meta')
-        sf = torch.empty((128, m), dtype=torch.int16, device='meta').mT
+        case = make_o_proj_case(m, device='meta', groups=groups)
+        mid = torch.empty((m, groups, 1024), dtype=torch.float8_e4m3fn, device='meta')
+        sf = torch.empty((groups * 1024 // 64, m), dtype=torch.int16, device='meta').mT
         kernels.extend((
             partial(deep_gemm.experimental.v41f_wv_o_proj, **case),
+            partial(deep_gemm.experimental.v41f_wv_o_proj, **make_o_proj_case(m, device='meta', bf16_wv=True, groups=groups)),
             partial(deep_gemm.fp8_einsum, 'bhr,hdr->bhd', case['x'], case['wv_weight'], (mid, sf), recipe=(1, 1, 32)),
             partial(deep_gemm.fp8_gemm_nt, (mid.flatten(1), sf), case['o_weight'], case['y'], recipe=(1, 1, 32)),
         ))
@@ -386,24 +420,28 @@ def test_v41f_wv_o_proj(
     shapes: tuple[int, ...] = O_PROJ_SHAPES,
     rounds: int = 20,
     skip_prof: bool = False,
+    groups: int = 8,
 ) -> None:
     print('Testing V41F Wv + O-proj:', flush=True)
-    compile_v41f_wv_o_proj(shapes)
+    compile_v41f_wv_o_proj(shapes, groups)
     weight_cache = {}
     for m in shapes:
-        case = make_o_proj_case(m)
-        init_o_proj_case(case, weight_cache=weight_cache)
-        check_replay(case, deep_gemm.experimental.v41f_wv_o_proj, check_o_proj_reference, ('y',), 'o_proj', rounds)
-        if not skip_prof:
-            benchmark_o_proj(case)
-        if m in (1, 128, 256, 513):
-            check_o_proj_alignment(case)
+        for bf16_wv in (False, True):
+            case = make_o_proj_case(m, bf16_wv=bf16_wv, groups=groups)
+            init_o_proj_case(case, weight_cache=weight_cache)
+            check_replay(case, deep_gemm.experimental.v41f_wv_o_proj, check_o_proj_reference, ('y',),
+                         'o_proj/bf16' if bf16_wv else 'o_proj/mxfp8', rounds)
+            if not skip_prof:
+                benchmark_o_proj(case)
+            if m in (1, 128, 129, 256, 257, 513):
+                check_o_proj_alignment(case)
     print(flush=True)
 
 
 def main() -> None:
     parser = ArgumentParser()
     parser.add_argument('select', nargs='?', default='all', choices=('all', 'qkv', 'o_proj'))
+    parser.add_argument('--groups', type=int, choices=(8, 16), default=8, help='O-projection groups')
     parser.add_argument('--m', type=int, nargs='+')
     parser.add_argument('--rounds', type=int, default=20)
     parser.add_argument('--skip-prof', '--no-prof', dest='skip_prof', action='store_true',
@@ -419,7 +457,7 @@ def main() -> None:
         test_v41f_qkv_lora(qkv_shapes, rounds=args.rounds, skip_prof=args.skip_prof)
     if args.select != 'qkv':
         o_proj_shapes = tuple(args.m) if args.m else O_PROJ_SHAPES
-        test_v41f_wv_o_proj(o_proj_shapes, rounds=args.rounds, skip_prof=args.skip_prof)
+        test_v41f_wv_o_proj(o_proj_shapes, rounds=args.rounds, skip_prof=args.skip_prof, groups=args.groups)
     print('V41F checks passed', flush=True)
 
 
